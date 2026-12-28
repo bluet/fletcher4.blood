@@ -86,7 +86,18 @@ pub fn demo() {
 | **256 KiB (L2)** | **30.80 GB/s** | 22.62 GB/s | 7.10 GB/s | 3.90 GB/s | 9.86 GB/s | 35.95 GB/s |
 | **1 MiB** | **26.78 GB/s** | 19.85 GB/s | 6.88 GB/s | 3.43 GB/s | 9.91 GB/s | 33.43 GB/s |
 | **16 MiB (L3)** | **14.52 GB/s** | 13.87 GB/s | 6.47 GB/s | 3.75 GB/s | 8.23 GB/s | 16.29 GB/s |
-| **128 MiB (RAM)** | **11.73 GB/s** | 10.96 GB/s | 6.21 GB/s | 3.83 GB/s | 7.59 GB/s | 12.23 GB/s |
+| **128 MiB (RAM)** | **11.73–12.06 GB/s** | 10.96–11.24 GB/s | 6.21–6.31 GB/s | 3.83 GB/s | 7.59 GB/s | 12.23 GB/s |
+
+### ARM64 Benchmarks (AWS Graviton4 `c8g.medium`, Neoverse-V2, 1 core, Official Blood `v0.0.26`)
+
+| Buffer Size | **Blood `u64x8` (0 `unsafe`)** | Blood `u64x4` | Blood Scalar | Go `go-simd/fletcher4` (Hand-Asm NEON) | Blood vs Go NEON |
+|---|---:|---:|---:|---:|---:|
+| **16 KiB (L1)** | **15.65 GB/s** | 13.44 GB/s | 5.28 GB/s | 10.75 GB/s | **+45.6% faster** |
+| **128 KiB (L2)** | **16.09 GB/s** | 13.49 GB/s | 5.29 GB/s | 10.88 GB/s | **+47.9% faster** |
+| **256 KiB (L2)** | **16.08 GB/s** | 13.31 GB/s | 5.27 GB/s | 10.67 GB/s | **+50.7% faster** |
+| **1 MiB (L2)** | **15.82 GB/s** | 13.24 GB/s | 5.27 GB/s | 10.44 GB/s | **+51.5% faster** |
+| **16 MiB (L3)** | **13.40 GB/s** | 11.94 GB/s | 5.28 GB/s | 10.31 GB/s | **+30.0% faster** |
+| **128 MiB (RAM)** | **13.51 GB/s** | 11.38 GB/s | 5.28 GB/s | 10.43 GB/s | **+29.5% faster** |
 
 Generated AVX-512 hot loop (`objdump -d` on `sum_u64x8_aligned`):
 
