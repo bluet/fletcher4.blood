@@ -1,0 +1,64 @@
+namespace bluet.fletcher4_bench
+
+@inline(never)
+priv fn run_u64x8(data: [u8]) -> bluet.fletcher4.Checksum {
+    bluet.fletcher4.sum_safe(data)
+}
+
+@inline(never)
+priv fn run_u64x4(data: [u8]) -> bluet.fletcher4.Checksum {
+    bluet.fletcher4.sum_safe_u64x4(data)
+}
+
+@inline(never)
+priv fn run_scalar(data: [u8]) -> bluet.fletcher4.Checksum {
+    bluet.fletcher4.sum_safe_scalar(data)
+}
+
+priv fn bench_size(name: str, data: [u8], reps: u64) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let total_bytes = (data.len() * reps).to_f64()
+
+    let s8 = run_u64x8(data)
+    let acc8: u64 = 0u64
+    let t0 = std.sys.Clock.now()
+    let r: u64 = 0u64
+    while r < reps { s8 = run_u64x8(data); acc8 = acc8 ^ s8.d.black_box(); r = r + 1u64 }
+    let g8 = total_bytes / ((std.sys.Clock.now() - t0).to_f64() / 1000000000.0) / 1073741824.0
+
+    let s4 = run_u64x4(data)
+    let acc4: u64 = 0u64
+    let t1 = std.sys.Clock.now()
+    r = 0u64
+    while r < reps { s4 = run_u64x4(data); acc4 = acc4 ^ s4.d.black_box(); r = r + 1u64 }
+    let g4 = total_bytes / ((std.sys.Clock.now() - t1).to_f64() / 1000000000.0) / 1073741824.0
+
+    let s1 = run_scalar(data)
+    let acc1: u64 = 0u64
+    let t2 = std.sys.Clock.now()
+    r = 0u64
+    while r < reps { s1 = run_scalar(data); acc1 = acc1 ^ s1.d.black_box(); r = r + 1u64 }
+    let g1 = total_bytes / ((std.sys.Clock.now() - t2).to_f64() / 1000000000.0) / 1073741824.0
+
+    assert s8 == s4 && s4 == s1 && acc8 == acc4 && acc4 == acc1
+    let msg = "${name} | u64x8=${g8} | u64x4=${g4} | scalar=${g1} GB/s | ${bluet.fletcher4.to_hex(s8)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(msg))?
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let max_sz: u64 = 134217728u64
+        let buf = Vec.filled<u8>(max_sz, 0u8)
+        let i: u64 = 0u64
+        while i < max_sz {
+            buf[i] = ((i * 31u64 + 17u64) & 255u64).to_u8()
+            i = i + 64u64
+        }
+        let v = buf.view_of()
+        bench_size("16KiB ", v[0u64..16384u64], 32768u64)?
+        bench_size("128KiB", v[0u64..131072u64], 4096u64)?
+        bench_size("256KiB", v[0u64..262144u64], 2048u64)?
+        bench_size("1MiB  ", v[0u64..1048576u64], 512u64)?
+        bench_size("16MiB ", v[0u64..16777216u64], 32u64)?
+        bench_size("128MiB", v[0u64..134217728u64], 8u64)?
+    }
+}

@@ -1,0 +1,87 @@
+namespace bluet.fletcher4
+
+test "known OpenZFS and Go test vectors" {
+    let hw = std.bytes.of_str("hello world")
+    let safe_hw = sum_safe(hw)
+    assert to_hex(safe_hw) == "00000000dc47f249000000022497dd8800000003d9542e2f00000005fa7ce43e"
+    assert safe_hw == sum_safe_u64x4(hw)
+    assert safe_hw == sum_safe_scalar(hw)
+
+    let compat_hw = sum_openzfs_compat(hw)
+    assert to_hex(compat_hw) == "00000000dbe385d700000001484feb3f00000001b4bc50a7000000022128b60f"
+
+    let hf = std.bytes.of_str("Hello, Fletcher-4!")
+    assert to_hex(sum_safe(hf)) == "0000000143737dbf00000004bbe0c86c0000000bf4ad5d8200000018e5aafe90"
+    assert sum_safe(hf) == sum_safe_u64x4(hf)
+    assert sum_safe(hf) == sum_safe_scalar(hf)
+}
+
+test "u64x8 and u64x4 kernels match scalar across sizes 0..515" {
+    let buf = Vec.with_capacity<u8>(520u64)
+    let i: u64 = 0u64
+    while i < 520u64 {
+        buf.push(((i * 73u64 + 19u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let sz: u64 = 0u64
+    while sz <= 515u64 {
+        let slice = buf.view_of()[0u64..sz]
+        let ref_sum = sum_safe_scalar(slice)
+        assert sum_safe_u64x4(slice) == ref_sum
+        assert sum_safe(slice) == ref_sum
+        sz = sz + 1u64
+    }
+}
+
+test "combine equals single-shot across all 4-byte split points" {
+    let n: u64 = 1024u64
+    let buf = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(((i * 131u64 + 7u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let full = sum_safe(buf)
+    let split: u64 = 0u64
+    while split <= n {
+        let left = sum_safe(buf.view_of()[0u64..split])
+        let right = sum_safe(buf.view_of()[split..n])
+        assert combine(left, n - split, right) == full
+        split = split + 4u64
+    }
+}
+
+test "streaming Hasher matches single-shot across adversarial unaligned chunks and non-mutating finalize" {
+    let n: u64 = 10003u64
+    let buf = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        buf.push(((i * 97u64 + 13u64) & 255u64).to_u8())
+        i = i + 1u64
+    }
+    let v = buf.view_of()
+    let want_safe = sum_safe(v)
+    let want_compat = sum_openzfs_compat(v)
+
+    let pattern: [u64; 9] = [1u64, 2u64, 3u64, 5u64, 7u64, 13u64, 31u64, 257u64, 4099u64]
+    let h = hasher_new()
+    let pos: u64 = 0u64
+    let step_idx: u64 = 0u64
+    while pos < n {
+        let take = pattern[step_idx % 9u64]
+        let end = if pos + take > n { n } else { pos + take }
+        hasher_update(mut h, v[pos..end])
+        let mid1 = hasher_finalize_safe(h)
+        let mid2 = hasher_finalize_safe(h)
+        assert mid1 == mid2
+        pos = end
+        step_idx = step_idx + 1u64
+    }
+    assert hasher_finalize_safe(h) == want_safe
+    assert hasher_finalize_openzfs(h) == want_compat
+
+    hasher_reset(mut h)
+    hasher_update(mut h, std.bytes.of_str("hello "))
+    hasher_update(mut h, std.bytes.of_str("world"))
+    assert hasher_finalize_safe(h) == sum_safe(std.bytes.of_str("hello world"))
+}

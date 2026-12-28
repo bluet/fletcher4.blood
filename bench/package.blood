@@ -1,0 +1,8 @@
+Package {
+    name: "bluet.fletcher4_bench",
+    version: "0.1.0",
+    entry: "bluet.fletcher4_bench.main",
+    deps: [
+        Dep { name: "bluet.fletcher4", source: .Path { path: ".." } },
+    ],
+}

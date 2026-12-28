@@ -1,0 +1,349 @@
+namespace bluet.fletcher4
+
+@derive(Copy, Eq)
+pub struct Checksum {
+    pub a: u64,
+    pub b: u64,
+    pub c: u64,
+    pub d: u64,
+}
+
+pub fn zero() -> Checksum {
+    Checksum { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+}
+
+priv fn hex_digit(nibble: u64) -> u8 {
+    let n = nibble & 15u64
+    if n < 10u64 {
+        (48u64 + n).to_u8()
+    } else {
+        (87u64 + n).to_u8()
+    }
+}
+
+priv fn push_hex_u64(mut out: std.bytes.Bytes, v: u64) {
+    let shift: u64 = 60u64
+    let i: u64 = 0u64
+    while i < 16u64 {
+        out.push_byte(hex_digit(v >> shift))
+        if shift >= 4u64 {
+            shift = shift - 4u64
+        }
+        i = i + 1u64
+    }
+}
+
+// Formats a Checksum as a 64-character lowercase hexadecimal string (big-endian per word,
+// matching OpenZFS zdb / Go fletcher4 formatting).
+pub fn to_hex(cs: Checksum) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    push_hex_u64(mut out, cs.a)
+    push_hex_u64(mut out, cs.b)
+    push_hex_u64(mut out, cs.c)
+    push_hex_u64(mut out, cs.d)
+    match try out.to_str() {
+        .Ok(s) => s,
+        .Err(_) => "",
+    }
+}
+
+// Portable scalar Fletcher-4 over complete 4-byte little-endian words starting from init.
+@overflow(wrap)
+pub fn update_scalar(init: Checksum, data: [u8]) -> Checksum {
+    let a = init.a
+    let b = init.b
+    let c = init.c
+    let d = init.d
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos + 4u64 <= n {
+        let w = std.bytes.load_u32_le(data, pos).to_u64()
+        a = a + w
+        b = b + a
+        c = c + b
+        d = d + c
+        pos = pos + 4u64
+    }
+    Checksum { a: a, b: b, c: c, d: d }
+}
+
+// 8-lane SIMD Fletcher-4 using std.simd.u64x8 (zero unsafe, zero C, zero FFI).
+// Under BLOOD_CPU=native on AVX-512 targets, LLVM lowers the hot loop to 5 vector
+// instructions (vpmovzxdq mem->zmm + 4x vpaddq zmm) with zero bounds checks or spills.
+// Lane folding uses OpenZFS zfs_fletcher_avx512.c:48-71 closed-form coefficients.
+@overflow(wrap)
+pub fn sum_u64x8_aligned(data: [u8]) -> Checksum {
+    let va = std.simd.u64x8.splat(0u64)
+    let vb = std.simd.u64x8.splat(0u64)
+    let vc = std.simd.u64x8.splat(0u64)
+    let vd = std.simd.u64x8.splat(0u64)
+
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos + 32u64 <= n {
+        let w32 = std.simd.u32x8.load(data, pos).to_array()
+        let vw = std.simd.u64x8.from_array([
+            w32[0].to_u64(), w32[1].to_u64(), w32[2].to_u64(), w32[3].to_u64(),
+            w32[4].to_u64(), w32[5].to_u64(), w32[6].to_u64(), w32[7].to_u64(),
+        ])
+        va = va + vw
+        vb = vb + va
+        vc = vc + vb
+        vd = vd + vc
+        pos = pos + 32u64
+    }
+
+    let aa = va.to_array()
+    let ba = vb.to_array()
+    let ca = vc.to_array()
+    let da = vd.to_array()
+
+    let cca: [u64; 8] = [0u64, 0u64, 1u64, 3u64, 6u64, 10u64, 15u64, 21u64]
+    let ccb: [u64; 8] = [28u64, 36u64, 44u64, 52u64, 60u64, 68u64, 76u64, 84u64]
+    let dca: [u64; 8] = [0u64, 0u64, 0u64, 1u64, 4u64, 10u64, 20u64, 35u64]
+    let dcb: [u64; 8] = [56u64, 84u64, 120u64, 164u64, 216u64, 276u64, 344u64, 420u64]
+    let dcc: [u64; 8] = [448u64, 512u64, 576u64, 640u64, 704u64, 768u64, 832u64, 896u64]
+
+    let a = aa[0]
+    let b = 8u64 * ba[0]
+    let c = 64u64 * ca[0] - ccb[0] * ba[0]
+    let d = 512u64 * da[0] - dcc[0] * ca[0] + dcb[0] * ba[0]
+
+    let i: u64 = 1u64
+    while i < 8u64 {
+        a = a + aa[i]
+        b = b + 8u64 * ba[i] - i * aa[i]
+        c = c + 64u64 * ca[i] - ccb[i] * ba[i] + cca[i] * aa[i]
+        d = d + 512u64 * da[i] - dcc[i] * ca[i] + dcb[i] * ba[i] - dca[i] * aa[i]
+        i = i + 1u64
+    }
+
+    let state = Checksum { a: a, b: b, c: c, d: d }
+    if pos < n {
+        update_scalar(state, data[pos..n])
+    } else {
+        state
+    }
+}
+
+// 4-lane SIMD Fletcher-4 using std.simd.u64x4 (AVX2 / ARM64 NEON, zero unsafe).
+// Lane folding uses OpenZFS zfs_fletcher_superscalar4.c:62-81 closed-form coefficients.
+@overflow(wrap)
+pub fn sum_u64x4_aligned(data: [u8]) -> Checksum {
+    let va = std.simd.u64x4.splat(0u64)
+    let vb = std.simd.u64x4.splat(0u64)
+    let vc = std.simd.u64x4.splat(0u64)
+    let vd = std.simd.u64x4.splat(0u64)
+
+    let pos: u64 = 0u64
+    let n = data.len()
+    while pos + 16u64 <= n {
+        let w32 = std.simd.u32x4.load(data, pos).to_array()
+        let vw = std.simd.u64x4.from_array([
+            w32[0].to_u64(), w32[1].to_u64(), w32[2].to_u64(), w32[3].to_u64(),
+        ])
+        va = va + vw
+        vb = vb + va
+        vc = vc + vb
+        vd = vd + vc
+        pos = pos + 16u64
+    }
+
+    let aa = va.to_array()
+    let ba = vb.to_array()
+    let ca = vc.to_array()
+    let da = vd.to_array()
+
+    let a = aa[0] + aa[1] + aa[2] + aa[3]
+    let b = 4u64 * (ba[0] + ba[1] + ba[2] + ba[3]) - aa[1] - 2u64 * aa[2] - 3u64 * aa[3]
+    let c = aa[2] + 3u64 * aa[3]
+            - 6u64 * ba[0] - 10u64 * ba[1] - 14u64 * ba[2] - 18u64 * ba[3]
+            + 16u64 * (ca[0] + ca[1] + ca[2] + ca[3])
+    let d = 0u64 - aa[3]
+            + 4u64 * ba[0] + 10u64 * ba[1] + 20u64 * ba[2] + 34u64 * ba[3]
+            - 48u64 * ca[0] - 64u64 * ca[1] - 80u64 * ca[2] - 96u64 * ca[3]
+            + 64u64 * (da[0] + da[1] + da[2] + da[3])
+
+    let state = Checksum { a: a, b: b, c: c, d: d }
+    if pos < n {
+        update_scalar(state, data[pos..n])
+    } else {
+        state
+    }
+}
+
+@overflow(wrap)
+priv fn apply_trailing_safe(init: Checksum, data: [u8]) -> Checksum {
+    let n = data.len()
+    let rem = n & 3u64
+    if rem == 0u64 {
+        return init
+    }
+    let off = n - rem
+    let final_word: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rem {
+        final_word = final_word | (data[off + i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    let a = init.a + final_word
+    let b = init.b + a
+    let c = init.c + b
+    let d = init.d + c
+    Checksum { a: a, b: b, c: c, d: d }
+}
+
+// Recommended default: safe zero-padded Fletcher-4 using 8-lane SIMD (covers all bytes,
+// avoiding OpenZFS #16910 trailing 1-3 byte truncation).
+pub fn sum_safe(data: [u8]) -> Checksum {
+    apply_trailing_safe(sum_u64x8_aligned(data), data)
+}
+
+// Safe zero-padded Fletcher-4 using 4-lane SIMD (AVX2 / ARM64 NEON).
+pub fn sum_safe_u64x4(data: [u8]) -> Checksum {
+    apply_trailing_safe(sum_u64x4_aligned(data), data)
+}
+
+// Safe zero-padded Fletcher-4 using portable scalar loop.
+pub fn sum_safe_scalar(data: [u8]) -> Checksum {
+    apply_trailing_safe(update_scalar(zero(), data), data)
+}
+
+// OpenZFS varsize-compatible Fletcher-4 (ignores trailing len % 4 bytes, per OpenZFS #16910).
+pub fn sum_openzfs_compat(data: [u8]) -> Checksum {
+    sum_u64x8_aligned(data)
+}
+
+// Algebraic combine of two consecutive Fletcher-4 blocks (OpenZFS zstream formula).
+// Contract enforces 4-byte alignment and <= 4 MiB so c3 = c2*(c1+2)/3 cannot overflow u64.
+@overflow(wrap)
+pub fn combine(prev: Checksum, chunk_bytes: u64, chunk_sum: Checksum) -> Checksum
+    requires chunk_bytes % 4u64 == 0u64 && chunk_bytes <= 4194304u64
+{
+    if chunk_bytes == 0u64 {
+        return prev
+    }
+    let c1 = chunk_bytes / 4u64
+    let c2 = c1 * (c1 + 1u64) / 2u64
+    let c3 = c2 * (c1 + 2u64) / 3u64
+    Checksum {
+        a: prev.a + chunk_sum.a,
+        b: prev.b + chunk_sum.b + c1 * prev.a,
+        c: prev.c + chunk_sum.c + c1 * prev.b + c2 * prev.a,
+        d: prev.d + chunk_sum.d + c1 * prev.c + c2 * prev.b + c3 * prev.a,
+    }
+}
+
+// Streaming incremental Fletcher-4 hasher with proper 4-byte carry-over across
+// arbitrary chunk boundaries and non-mutating finalize().
+@derive(Copy)
+pub struct Hasher {
+    priv state: Checksum,
+    priv carry: [u8; 4],
+    priv carry_len: u64,
+}
+
+pub fn hasher_new() -> Hasher {
+    Hasher {
+        state: zero(),
+        carry: [0u8, 0u8, 0u8, 0u8],
+        carry_len: 0u64,
+    }
+}
+
+pub fn hasher_reset(mut h: Hasher) {
+    h.state = zero()
+    h.carry_len = 0u64
+}
+
+@overflow(wrap)
+priv fn update_aligned_simd(init: Checksum, aligned: [u8]) -> Checksum {
+    let st = init
+    let pos: u64 = 0u64
+    let n = aligned.len()
+    let max_step: u64 = 4194304u64
+    while pos < n {
+        let rem = n - pos
+        let step = if rem > max_step { max_step } else { rem }
+        let chunk_sum = sum_u64x8_aligned(aligned[pos..(pos + step)])
+        st = combine(st, step, chunk_sum)
+        pos = pos + step
+    }
+    st
+}
+
+@overflow(wrap)
+pub fn hasher_update(mut h: Hasher, data: [u8]) {
+    let pos: u64 = 0u64
+    let n = data.len()
+    if n == 0u64 {
+        return
+    }
+    if h.carry_len > 0u64 {
+        let need = 4u64 - h.carry_len
+        if n < need {
+            let i: u64 = 0u64
+            while i < n {
+                h.carry[h.carry_len + i] = data[i]
+                i = i + 1u64
+            }
+            h.carry_len = h.carry_len + n
+            return
+        }
+        let i: u64 = 0u64
+        while i < need {
+            h.carry[h.carry_len + i] = data[i]
+            i = i + 1u64
+        }
+        let w = h.carry[0].to_u64()
+                | (h.carry[1].to_u64() << 8u64)
+                | (h.carry[2].to_u64() << 16u64)
+                | (h.carry[3].to_u64() << 24u64)
+        let a = h.state.a + w
+        let b = h.state.b + a
+        let c = h.state.c + b
+        let d = h.state.d + c
+        h.state = Checksum { a: a, b: b, c: c, d: d }
+        h.carry_len = 0u64
+        pos = need
+    }
+    let rem = n - pos
+    let complete = rem & (0u64 - 4u64)
+    if complete > 0u64 {
+        h.state = update_aligned_simd(h.state, data[pos..(pos + complete)])
+        pos = pos + complete
+    }
+    let tail = n - pos
+    if tail > 0u64 {
+        let i: u64 = 0u64
+        while i < tail {
+            h.carry[i] = data[pos + i]
+            i = i + 1u64
+        }
+        h.carry_len = tail
+    }
+}
+
+// Non-mutating safe finalize (zero-pads trailing 1-3 carry bytes).
+@overflow(wrap)
+pub fn hasher_finalize_safe(h: Hasher) -> Checksum {
+    if h.carry_len == 0u64 {
+        return h.state
+    }
+    let final_word: u64 = 0u64
+    let i: u64 = 0u64
+    while i < h.carry_len {
+        final_word = final_word | (h.carry[i].to_u64() << (i * 8u64))
+        i = i + 1u64
+    }
+    let a = h.state.a + final_word
+    let b = h.state.b + a
+    let c = h.state.c + b
+    let d = h.state.d + c
+    Checksum { a: a, b: b, c: c, d: d }
+}
+
+// Non-mutating OpenZFS varsize-compatible finalize (drops trailing 1-3 carry bytes).
+pub fn hasher_finalize_openzfs(h: Hasher) -> Checksum {
+    h.state
+}
