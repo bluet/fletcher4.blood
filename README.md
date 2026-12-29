@@ -1,5 +1,7 @@
 # fletcher4.blood (`bluet.fletcher4`)
 
+[![BloodPkg](https://bloodpkg.org/badge/bluet/fletcher4.blood.svg)](https://bloodpkg.org/pkg/bluet/fletcher4.blood/)
+
 High-performance, **zero-`unsafe`**, **zero-capability (`caps: []`)**, **zero-FFI** ZFS/OpenZFS Fletcher-4 checksum library for the [Blood](https://blood-lang.org/) programming language — reaching **35.1 GB/s** on AVX-512 using `std.simd.u64x8`.
 
 Built for storage and backup integrity pipelines (originating from [BunkerVault](https://bunkervault.io/) / VORC).
